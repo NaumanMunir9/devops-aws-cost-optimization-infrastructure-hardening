@@ -1,0 +1,153 @@
+name: Terraform Plan / Apply
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform-plan.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+env:
+  TF_VERSION: "1.7.4"
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+
+jobs:
+  # ─────────────────────────────────────────────────────────
+  # PR: fmt check + validate + plan (post output as comment)
+  # ─────────────────────────────────────────────────────────
+  plan:
+    if: github.event_name == 'pull_request'
+    name: Terraform Plan (PR)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (read-only)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        id: fmt
+        run: terraform fmt -check -recursive
+        continue-on-error: true
+
+      - name: Terraform Init
+        id: init
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        id: validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan -input=false -no-color -out=tfplan 2>&1 | tee plan_output.txt
+          echo "exitcode=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
+        continue-on-error: true
+        env:
+          TF_VAR_environment: ${{ vars.TF_ENVIRONMENT }}
+          TF_VAR_vpc_id: ${{ secrets.VPC_ID }}
+          TF_VAR_rds_identifier: ${{ secrets.RDS_IDENTIFIER }}
+          TF_VAR_cloudfront_distribution_id: ${{ secrets.CF_DISTRIBUTION_ID }}
+          TF_VAR_route53_hosted_zone_id: ${{ secrets.HOSTED_ZONE_ID }}
+          TF_VAR_alarm_email: ${{ secrets.ALARM_EMAIL }}
+
+      - name: Post plan as PR comment
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('terraform/plan_output.txt', 'utf8').trim();
+            const truncated = plan.length > 60000 ? plan.slice(0, 60000) + '\n...(truncated)' : plan;
+            const fmtStatus = '${{ steps.fmt.outcome }}' === 'success' ? '✅' : '⚠️';
+            const planStatus = '${{ steps.plan.outcome }}' === 'success' ? '✅' : '❌';
+            const body = [
+              `## Terraform Plan — \`${{ github.head_ref }}\``,
+              `| Step | Status |`,
+              `|------|--------|`,
+              `| Format | ${fmtStatus} \`${{ steps.fmt.outcome }}\` |`,
+              `| Validate | ✅ \`${{ steps.validate.outcome }}\` |`,
+              `| Plan | ${planStatus} \`${{ steps.plan.outcome }}\` |`,
+              ``,
+              `<details><summary>Show Plan Output</summary>`,
+              ``,
+              `\`\`\`hcl`,
+              truncated,
+              `\`\`\``,
+              `</details>`,
+            ].join('\n');
+            github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      - name: Fail if plan failed
+        if: steps.plan.outputs.exitcode != '0'
+        run: exit 1
+
+  # ─────────────────────────────────────────────────────────
+  # Main branch push: apply
+  # ─────────────────────────────────────────────────────────
+  apply:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Terraform Apply (main)
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve -input=false
+        env:
+          TF_VAR_environment: ${{ vars.TF_ENVIRONMENT }}
+          TF_VAR_vpc_id: ${{ secrets.VPC_ID }}
+          TF_VAR_rds_identifier: ${{ secrets.RDS_IDENTIFIER }}
+          TF_VAR_cloudfront_distribution_id: ${{ secrets.CF_DISTRIBUTION_ID }}
+          TF_VAR_route53_hosted_zone_id: ${{ secrets.HOSTED_ZONE_ID }}
+          TF_VAR_alarm_email: ${{ secrets.ALARM_EMAIL }}
